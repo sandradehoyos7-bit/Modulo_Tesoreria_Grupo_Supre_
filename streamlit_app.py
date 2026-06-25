@@ -26,7 +26,7 @@ def conexion():
 
 
 con = conexion()
-USUARIO = "ralvarez@supre.com.co"
+USUARIO = "tesoreria@supre.com.co"
 
 
 def money(v):
