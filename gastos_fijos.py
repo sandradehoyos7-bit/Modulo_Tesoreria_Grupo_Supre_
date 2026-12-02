@@ -531,9 +531,9 @@ def cumplimiento_por(df, col):
 def exportar_xlsx(con):
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as xw:
-        _df(con, "SELECT * FROM gf_obligacion").to_excel(xw, "Catalogo", index=False)
-        _df(con, "SELECT * FROM gf_pago").to_excel(xw, "Seguimiento", index=False)
-        _df(con, "SELECT * FROM gf_historial").to_excel(xw, "Historial", index=False)
+        _df(con, "SELECT * FROM gf_obligacion").to_excel(xw, sheet_name="Catalogo", index=False)
+        _df(con, "SELECT * FROM gf_pago").to_excel(xw, sheet_name="Seguimiento", index=False)
+        _df(con, "SELECT * FROM gf_historial").to_excel(xw, sheet_name="Historial", index=False)
     return buf.getvalue()
 
 
