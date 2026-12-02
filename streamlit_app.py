@@ -10,6 +10,8 @@ import streamlit as st
 
 import core
 import planos
+import gastos_fijos
+import gf_ui
 
 st.set_page_config(page_title="Tesoreria Integral - Supre", page_icon=":moneybag:", layout="wide")
 
@@ -22,10 +24,29 @@ def conexion():
     con = core.get_conn()
     core.init_db(con)
     planos.init_planos(con)
+    gastos_fijos.init_gf(con)
     return con
 
 
 con = conexion()
+
+
+@st.cache_resource
+def conexion_gf():
+    """Gastos fijos: Postgres/Supabase si hay `gf_database_url` en secrets; si no, SQLite temporal."""
+    try:
+        url = st.secrets.get("gf_database_url")
+    except Exception:
+        url = None
+    c = gastos_fijos.conectar(url, fallback=con)
+    gastos_fijos.init_gf(c)
+    return c
+
+
+try:
+    gf_con, gf_error = conexion_gf(), None
+except Exception as e:  # no caer en SQLite en silencio: se perderia el historico
+    gf_con, gf_error = None, "%s: %s" % (type(e).__name__, str(e).splitlines()[0][:200] if str(e) else "")
 USUARIO = "tesoreria@supre.com.co"
 
 
@@ -327,7 +348,7 @@ with st.sidebar:
                 unsafe_allow_html=True)
     st.write("")
     categoria = st.radio("Categoria",
-                         ["Seguimiento y control de cuentas por pagar", "Archivos planos bancos"],
+                         ["Seguimiento y control de cuentas por pagar", "Archivos planos bancos", "Gastos fijos"],
                          label_visibility="collapsed", key="categoria")
     st.write("")
     if categoria == "Seguimiento y control de cuentas por pagar":
@@ -338,6 +359,14 @@ with st.sidebar:
         pagina = st.radio("Seccion",
                           ["Carga masiva", "Dashboard", "Facturas", "Pagos", "Anulaciones"],
                           label_visibility="collapsed", key="pg_cxp")
+    elif categoria == "Gastos fijos":
+        st.markdown(
+            "<div style='color:#1f3864;font-weight:700;font-size:12px;"
+            "text-transform:uppercase;letter-spacing:.5px'>Gastos fijos</div>",
+            unsafe_allow_html=True)
+        gf_ctx = gf_ui.login(gf_con) if gf_con is not None else None
+        pagina = st.radio("Seccion", gf_ui.paginas(gf_ctx),
+                          label_visibility="collapsed", key="pg_gf")
     else:
         st.markdown(
             "<div style='color:#1f3864;font-weight:700;font-size:12px;"
@@ -351,10 +380,15 @@ with st.sidebar:
     st.caption(f"Usuario: **{USUARIO}**")
     n = con.execute("SELECT COUNT(*) n FROM factura WHERE activo=1").fetchone()["n"]
     st.caption(f"Facturas en sistema: **{n}**")
-    with st.expander("Opciones"):
+    if not (categoria == "Gastos fijos" and gf_ctx is not None and gf_ctx["rol"] == "cajera"):
+      with st.expander("Opciones"):
         if st.button("Limpiar Tesoreria Integral (CxP)", use_container_width=True):
             core.reset_db(con)
             st.success("Datos de Tesoreria Integral reiniciados.")
+            st.rerun()
+        if gf_con is not None and st.button("Limpiar Gastos fijos", use_container_width=True):
+            gastos_fijos.reset_gf(gf_con)
+            st.success("Datos de Gastos fijos reiniciados.")
             st.rerun()
         if st.button("Limpiar Archivos Planos (bancos)", use_container_width=True):
             planos.reset_planos(con)
@@ -362,6 +396,19 @@ with st.sidebar:
             st.session_state.pop("ap_err", None)
             st.success("Datos de Archivos Planos reiniciados.")
             st.rerun()
+
+
+# ===============================================================================
+# CATEGORIA: GASTOS FIJOS
+# ===============================================================================
+if categoria == "Gastos fijos":
+    if gf_con is None:
+        st.title("Gastos fijos")
+        st.error("No se pudo conectar a la base de datos de Gastos fijos. Revisa `gf_database_url` "
+                 "en Secrets. Detalle: " + gf_error)
+        st.stop()
+    gf_ui.render(gf_con, gf_ctx, pagina)
+    st.stop()
 
 
 # ===============================================================================

@@ -113,3 +113,60 @@ Estructura del archivo de **Información Bancaria**: `cedula, nombre, tipo_cuent
 
 > Las cuentas pagadoras (NIT pagador, cuenta a debitar, etc.) se configuran en **Cuentas Pagadoras**
 > por Empresa + Banco; el encabezado Bancolombia las usa al generar el archivo.
+
+---
+
+## Categoría: Gastos fijos (seguimiento de pagos)
+
+Tercera categoría de la app. Una fila por **obligación y periodo (AAAA-MM)**; es la base histórica.
+
+**Cajera** (ve solo sus gastos): *Mis pagos* (marca el pago: fecha, valor, medio, enlace al soporte) y *Mi historial*.
+**Tesorería**: *Tablero* (pagado, % a tiempo, vencidos, cumplimiento por cajera/categoría, evolución mensual),
+*Seguimiento* (registrar pago/RC, corregir, trazabilidad), *Historial* (descarga a Excel),
+*Catálogo* (carga la lista de SharePoint en Excel/CSV) y *Periodos y respaldo*.
+
+Estados: Programado → RC enviado → Pagado → Soporte cargado. "Vencido" y "Pagado tarde" se calculan contra la fecha límite.
+
+Flujo mensual: 1) Catálogo → importar; 2) Periodos y respaldo → *Generar periodo*; 3) las cajeras marcan los pagos.
+
+### Usuarios (login)
+Crea `.streamlit/secrets.toml` (en Streamlit Cloud: *Settings → Secrets*). Ver `secrets.toml.example`.
+Sin este bloque la categoría corre en **modo demo** (sin login). El campo `nombre` de la cajera debe coincidir
+con "Cajera responsable" del catálogo.
+
+### Base de datos permanente (Supabase, gratis)
+1. Crea un proyecto en https://supabase.com → **Project Settings → Database → Connection string → URI**
+   (usa la del *Session pooler*; reemplaza `[YOUR-PASSWORD]` por tu clave; si tiene símbolos como `@` o `#`, codifícalos: `@`=`%40`, `#`=`%23`).
+2. En Streamlit Cloud → **Settings → Secrets** agrega `gf_database_url = "postgresql://..."` (ver `secrets.toml.example`).
+3. Reinicia la app. Las tablas `gf_*` se crean solas. En *Periodos y respaldo* verás "Almacenamiento: base externa".
+
+Si defines la URL y no se puede conectar, la app muestra el error y **no** cae a SQLite (para no perder datos sin darte cuenta).
+Para migrar lo que ya tengas en modo temporal: *Descargar respaldo* antes de configurar la URL y *Restaurar* después.
+Solo Gastos fijos usa la base externa; CxP y Archivos planos siguen como estaban.
+
+### Recordatorios automáticos por correo
+Un script (`recordatorios.py`) corre **todos los días a las 7:00 a. m. (Colombia)** con GitHub Actions
+(`.github/workflows/recordatorios.yml`), lee la misma base de Postgres y envía **un correo por cajera**:
+
+| Cuándo | Aviso | Quién recibe |
+|---|---|---|
+| 3 días antes / 1 día antes / día límite | Vence en 3 días / mañana / HOY | Cajera |
+| 1 día tarde | VENCIDO | Cajera + copia Tesorería |
+| 3 días tarde | VENCIDO – escalamiento | Cajera + copia Tesorería y jefe |
+| Después | Se repite cada 2 días hasta que se pague | igual |
+
+Además Tesorería recibe un **resumen diario** (vencidos, por vencer, sin RC, y gastos sin correo de cajera).
+No envía domingos, sábados ni festivos de Colombia; el día siguiente "se pone al día" sin duplicar avisos.
+Un gasto pagado deja de recibir recordatorios. Solo se avisa lo que ya tiene RC enviado.
+
+**Configuración (una vez)**
+1. En el **catálogo** agrega la columna `CORREO CAJERA` (o llénala en la pantalla *Catálogo*).
+2. En GitHub: **Settings → Secrets and variables → Actions → New repository secret**, crea:
+   `GF_DATABASE_URL` (la misma de Supabase), `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM`,
+   `SMTP_TLS` (`starttls`, `ssl` o `none`), `TESORERIA_EMAIL`, `JEFE_EMAIL` (opcional) y `APP_URL` (link de la app).
+   Microsoft 365: `smtp.office365.com`, puerto `587`, `starttls` (TI debe tener habilitado *SMTP autenticado* en ese buzón).
+3. Prueba: **Actions → Recordatorios gastos fijos → Run workflow** (con *dry_run* marcado solo muestra lo que enviaría).
+4. Para la pantalla *Recordatorios* de la app (vista previa y envío manual) agrega en Secrets de Streamlit la sección
+   `[gf_recordatorios]` con las mismas claves (ver `secrets.toml.example`).
+
+> GitHub pausa los flujos programados si el repositorio pasa 60 días sin actividad; vuelve a activarlo en la pestaña *Actions*.

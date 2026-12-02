@@ -1,0 +1,34 @@
+name: Recordatorios gastos fijos
+
+on:
+  schedule:
+    - cron: "0 12 * * *"        # 12:00 UTC = 7:00 a. m. Colombia (GitHub puede demorarlo unos minutos)
+  workflow_dispatch:             # boton "Run workflow" para probar a mano
+    inputs:
+      dry_run:
+        description: "Solo mostrar lo que enviaria (no envia correos)"
+        type: boolean
+        default: true
+
+jobs:
+  enviar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pandas psycopg2-binary holidays
+      - name: Enviar recordatorios
+        run: python recordatorios.py ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) && '--dry-run' || '' }}
+        env:
+          GF_DATABASE_URL: ${{ secrets.GF_DATABASE_URL }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          SMTP_FROM: ${{ secrets.SMTP_FROM }}
+          SMTP_TLS: ${{ secrets.SMTP_TLS }}
+          TESORERIA_EMAIL: ${{ secrets.TESORERIA_EMAIL }}
+          JEFE_EMAIL: ${{ secrets.JEFE_EMAIL }}
+          APP_URL: ${{ secrets.APP_URL }}
