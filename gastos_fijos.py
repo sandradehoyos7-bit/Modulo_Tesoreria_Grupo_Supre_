@@ -30,11 +30,14 @@ CREATE TABLE IF NOT EXISTS gf_obligacion (
 CREATE TABLE IF NOT EXISTS gf_pago (
     id {PK},
     obligacion_id INTEGER NOT NULL, periodo TEXT NOT NULL,
-    fecha_rc TEXT, fecha_limite TEXT, valor_rc {REAL} DEFAULT 0,
+    fecha_rc TEXT, fecha_limite TEXT, valor_rc {REAL} DEFAULT 0, fecha_notificacion TEXT,
     estado TEXT DEFAULT 'Programado',
     fecha_pago TEXT, valor_pagado {REAL}, medio_pago TEXT, soporte_url TEXT, notas TEXT,
     actualizado_por TEXT, actualizado_en TEXT,
     UNIQUE (obligacion_id, periodo)
+);
+CREATE TABLE IF NOT EXISTS gf_config (
+    clave TEXT PRIMARY KEY, valor TEXT
 );
 CREATE TABLE IF NOT EXISTS gf_recordatorio (
     id {PK},
@@ -97,12 +100,16 @@ def _ensure_col(con, tabla, col, decl):
 def init_gf(con):
     con.executescript(schema_sql(es_externa(con)))
     _ensure_col(con, "gf_obligacion", "correo_cajera", "TEXT")
+    _ensure_col(con, "gf_pago", "fecha_notificacion", "TEXT")
     con.commit()
 
 
 # --------------------------------------------------------------------------
 # Base externa (PostgreSQL / Supabase). Imita la parte de la API de sqlite3 que usa este modulo.
 # --------------------------------------------------------------------------
+TABLAS_SIN_ID = {"gf_config"}
+
+
 class _Cur:
     def __init__(self, cur, lastrowid=None):
         self._cur, self.lastrowid, self.rowcount = cur, lastrowid, cur.rowcount
@@ -156,7 +163,10 @@ class PGConn:
 
     def execute(self, sql, params=()):
         sql = self._conv(sql)
-        ins = sql.lstrip().upper().startswith("INSERT") and "RETURNING" not in sql.upper()
+        import re
+        m = re.match(r"\s*INSERT\s+INTO\s+(\w+)", sql, re.I)
+        # RETURNING id solo en tablas con columna id (gf_config usa 'clave' como llave)
+        ins = bool(m) and m.group(1).lower() not in TABLAS_SIN_ID and "RETURNING" not in sql.upper()
         if ins:
             sql += " RETURNING id"
 
@@ -315,7 +325,7 @@ def _dia_de(v):
 
 def parse_catalogo(filename, raw):
     """Lee .xlsx/.csv con los encabezados de la lista de SharePoint. Devuelve (DataFrame, errores).
-    Dia limite: usa la columna DIAS (numero del mes) y, si falta, el dia de la fecha en DIA.
+    Dia de notificacion a la cajera: usa la columna DIAS (numero del mes) y, si falta, el dia de la fecha en DIA.
     ESTATUS 'Sin iniciar' deja la obligacion inactiva. Textos y categorias se normalizan."""
     if filename.lower().endswith(".csv"):
         try:
@@ -343,7 +353,7 @@ def parse_catalogo(filename, raw):
     if all(_s(x) == "" for x in out["servicio"]):
         errores.append("No se encontro la columna SERVICIO.")
     if all(_s(x) == "" for x in out["dia_limite"]):
-        errores.append("No se encontro el dia limite (columna DIAS o DIA).")
+        errores.append("No se encontro el dia de notificacion (columna DIAS o DIA).")
     return out, errores
 
 
@@ -392,29 +402,79 @@ def asignar_correo_cajera(con, cajera, correo):
 # --------------------------------------------------------------------------
 # Periodos
 # --------------------------------------------------------------------------
-def fecha_limite_periodo(periodo, dia):
+PLAZO_DEFECTO = 2
+
+
+def get_config(con, clave, defecto=None):
+    r = con.execute("SELECT valor FROM gf_config WHERE clave=?", (clave,)).fetchone()
+    return r[0] if r else defecto
+
+
+def set_config(con, clave, valor):
+    if con.execute("SELECT 1 FROM gf_config WHERE clave=?", (clave,)).fetchone():
+        con.execute("UPDATE gf_config SET valor=? WHERE clave=?", (str(valor), clave))
+    else:
+        con.execute("INSERT INTO gf_config (clave, valor) VALUES (?,?)", (clave, str(valor)))
+    con.commit()
+
+
+def plazo_pago(con):
+    """Dias que tiene la cajera para pagar, contados desde el dia de notificacion."""
+    try:
+        return max(0, int(get_config(con, "plazo_pago_dias", PLAZO_DEFECTO)))
+    except (TypeError, ValueError):
+        return PLAZO_DEFECTO
+
+
+def fecha_notificacion_periodo(periodo, dia):
     y, m = int(periodo[:4]), int(periodo[5:7])
     ult = calendar.monthrange(y, m)[1]
-    return dt.date(y, m, min(int(dia), ult)).isoformat()
+    return dt.date(y, m, min(int(dia), ult))
+
+
+def fecha_limite_periodo(periodo, dia, plazo=0):
+    """Fecha limite = dia de notificacion del periodo + plazo de pago (dias calendario)."""
+    return (fecha_notificacion_periodo(periodo, dia) + dt.timedelta(days=int(plazo))).isoformat()
 
 
 def generar_periodo(con, periodo, usuario):
     """Crea una fila de seguimiento por cada obligacion activa que aun no la tenga. Idempotente."""
-    creadas = 0
+    creadas, plazo = 0, plazo_pago(con)
     for o in con.execute("SELECT * FROM gf_obligacion WHERE activo=1").fetchall():
         ya = con.execute("SELECT 1 FROM gf_pago WHERE obligacion_id=? AND periodo=?",
                          (o["id"], periodo)).fetchone()
         if ya:
             continue
         cur = con.execute(
-            "INSERT INTO gf_pago (obligacion_id, periodo, fecha_limite, valor_rc, estado,"
-            " actualizado_por, actualizado_en) VALUES (?,?,?,?,?,?,?)",
-            (o["id"], periodo, fecha_limite_periodo(periodo, o["dia_limite"]),
+            "INSERT INTO gf_pago (obligacion_id, periodo, fecha_notificacion, fecha_limite, valor_rc,"
+            " estado, actualizado_por, actualizado_en) VALUES (?,?,?,?,?,?,?,?)",
+            (o["id"], periodo, fecha_notificacion_periodo(periodo, o["dia_limite"]).isoformat(),
+             fecha_limite_periodo(periodo, o["dia_limite"], plazo),
              o["valor_estimado"] or 0, "Programado", usuario, now()))
         log(con, cur.lastrowid, "estado", "", "Programado", usuario, "Periodo generado")
         creadas += 1
     con.commit()
     return creadas
+
+
+def recalcular_limites(con, periodo, usuario):
+    """Aplica el plazo actual a los gastos NO pagados del periodo (pisa fechas limite editadas a mano)."""
+    plazo, n = plazo_pago(con), 0
+    filas = con.execute("SELECT p.id, p.fecha_limite, o.dia_limite FROM gf_pago p"
+                        " JOIN gf_obligacion o ON o.id=p.obligacion_id"
+                        " WHERE p.periodo=? AND p.estado IN ('Programado','RC enviado')", (periodo,)).fetchall()
+    for r in filas:
+        nueva = fecha_limite_periodo(periodo, r["dia_limite"], plazo)
+        if nueva != r["fecha_limite"]:
+            con.execute("UPDATE gf_pago SET fecha_notificacion=?, fecha_limite=?, actualizado_por=?,"
+                        " actualizado_en=? WHERE id=?",
+                        (fecha_notificacion_periodo(periodo, r["dia_limite"]).isoformat(), nueva,
+                         usuario, now(), r["id"]))
+            log(con, r["id"], "fecha_limite", r["fecha_limite"], nueva, usuario,
+                "Plazo de pago = %d dia(s)" % plazo)
+            n += 1
+    con.commit()
+    return n
 
 
 def periodos(con):
@@ -427,7 +487,7 @@ def periodos(con):
 # --------------------------------------------------------------------------
 SQL_SEG = """
 SELECT p.id, p.periodo, o.centro_costo, o.base, o.categoria, o.servicio, o.operador, o.contrato,
-       o.cajera, o.correo_cajera, o.correo_causacion, p.fecha_rc, p.fecha_limite, p.valor_rc, p.estado, p.fecha_pago, p.valor_pagado,
+       o.cajera, o.correo_cajera, o.correo_causacion, p.fecha_rc, p.fecha_notificacion, p.fecha_limite, p.valor_rc, p.estado, p.fecha_pago, p.valor_pagado,
        p.medio_pago, p.soporte_url, p.notas, p.actualizado_por, p.actualizado_en
 FROM gf_pago p JOIN gf_obligacion o ON o.id = p.obligacion_id
 """
