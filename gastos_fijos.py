@@ -262,18 +262,61 @@ def guardar_obligacion(con, datos, oid=None):
                     " correo_causacion=?, correo_legalizacion=?, activo=?, correo_cajera=? WHERE id=?",
                     vals + [oid])
     else:
-        con.execute("INSERT INTO gf_obligacion (centro_costo, base, categoria, servicio, operador,"
+        cur = con.execute("INSERT INTO gf_obligacion (centro_costo, base, categoria, servicio, operador,"
                     " contrato, dia_limite, valor_estimado, cajera, correo_causacion,"
                     " correo_legalizacion, activo, correo_cajera) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", vals)
+        oid = cur.lastrowid
     con.commit()
+    return oid
 
 
-def _llave_obl(centro, servicio, contrato):
-    return "|".join(_s(x).upper() for x in (centro, servicio, contrato))
+def _llave_obl(centro, servicio, contrato, dia=""):
+    """Identifica una obligacion. Incluye el dia: un mismo servicio puede pagarse 2 veces al mes."""
+    return "|".join(_s(x).upper() for x in (centro, servicio, contrato, dia))
+
+
+def _espacios(v):
+    return " ".join(_s(v).split())
+
+
+def _sin_tildes(t):
+    import unicodedata
+    return "".join(c for c in unicodedata.normalize("NFD", t) if unicodedata.category(c) != "Mn")
+
+
+def normalizar_categoria(v):
+    """Unifica variantes de escritura (espacios, mayusculas, errores) para que el tablero no las separe."""
+    c = _espacios(v).upper()
+    base = _sin_tildes(c)
+    if not base or all(ch.isdigit() or not ch.isalnum() for ch in base):
+        return "SIN CATEGORIA"
+    if base.startswith("OBLIGACION"):          # OBLIGACION/ES FINANCIERA/S, FIANCIERAS, ... CREDITOS
+        return "OBLIGACIONES FINANCIERAS CREDITOS"
+    return c
+
+
+def _dia_de(v):
+    """Dia del mes (1-31) desde un numero ('04', 11.0) o una fecha ('2026-10-11 00:00:00', '11/10/2026')."""
+    t = _s(v)
+    if not t:
+        return 0
+    try:
+        d = int(float(t))
+        return d if 1 <= d <= 31 else 0
+    except ValueError:
+        pass
+    try:
+        if len(t) >= 10 and t[4] == "-":       # ISO AAAA-MM-DD: sin ambiguedad
+            return pd.to_datetime(t[:10]).day
+        return pd.to_datetime(t, dayfirst=True).day
+    except Exception:
+        return 0
 
 
 def parse_catalogo(filename, raw):
-    """Lee .xlsx/.csv con los encabezados de la lista de SharePoint. Devuelve (DataFrame, errores)."""
+    """Lee .xlsx/.csv con los encabezados de la lista de SharePoint. Devuelve (DataFrame, errores).
+    Dia limite: usa la columna DIAS (numero del mes) y, si falta, el dia de la fecha en DIA.
+    ESTATUS 'Sin iniciar' deja la obligacion inactiva. Textos y categorias se normalizan."""
     if filename.lower().endswith(".csv"):
         try:
             df = pd.read_csv(io.BytesIO(raw), dtype=str, sep=None, engine="python",
@@ -283,46 +326,67 @@ def parse_catalogo(filename, raw):
     else:
         df = pd.read_excel(io.BytesIO(raw), dtype=str)
     cols = {str(c).strip().lower(): c for c in df.columns}
-    out = pd.DataFrame()
+    out = pd.DataFrame(index=df.index)
     for dest, alias in ALIAS.items():
         src = next((cols[a] for a in alias if a in cols), None)
         out[dest] = df[src] if src is not None else ""
+    if "dias" in cols:      # DIAS manda; DIA (fecha) solo cuando DIAS viene vacio
+        base = out["dia_limite"]
+        out["dia_limite"] = [(_dia_de(a) or _dia_de(b) or "") for a, b in zip(df[cols["dias"]], base)]
+    out["categoria_original"] = out["categoria"]
+    out["categoria"] = [normalizar_categoria(x) for x in out["categoria"]]
+    for c in ("centro_costo", "base", "servicio", "operador", "contrato", "cajera"):
+        out[c] = [_espacios(x) for x in out[c]]
+    est = df[cols["estatus"]] if "estatus" in cols else pd.Series([""] * len(df), index=df.index)
+    out["activo"] = [0 if _espacios(e).lower() == "sin iniciar" else 1 for e in est]
     errores = []
     if all(_s(x) == "" for x in out["servicio"]):
         errores.append("No se encontro la columna SERVICIO.")
     if all(_s(x) == "" for x in out["dia_limite"]):
-        errores.append("No se encontro la columna DIA (dia limite de pago).")
+        errores.append("No se encontro el dia limite (columna DIAS o DIA).")
     return out, errores
 
 
 def cargar_catalogo(con, df):
-    """Upsert por centro de costo + servicio + contrato. Devuelve (nuevas, actualizadas, rechazadas)."""
-    existentes = {_llave_obl(r["centro_costo"], r["servicio"], r["contrato"]): r["id"]
-                  for r in con.execute("SELECT id, centro_costo, servicio, contrato"
+    """Upsert por centro de costo + servicio + contrato + dia. Devuelve (nuevas, actualizadas, rechazadas)."""
+    existentes = {_llave_obl(r["centro_costo"], r["servicio"], r["contrato"], r["dia_limite"]): r["id"]
+                  for r in con.execute("SELECT id, centro_costo, servicio, contrato, dia_limite"
                                        " FROM gf_obligacion").fetchall()}
     nuevas = act = rech = 0
     for _, r in df.iterrows():
         d = {c: r[c] for c in CAT_COLS}
-        try:
-            dia = int(float(_s(d["dia_limite"]))) if _s(d["dia_limite"]) else 0
-            # tolera fechas tipo 11/10/2026: toma el dia
-        except ValueError:
-            try:
-                dia = pd.to_datetime(_s(d["dia_limite"]), dayfirst=True).day
-            except Exception:
-                dia = 0
+        d["activo"] = int(r["activo"]) if "activo" in df.columns else 1
+        dia = _dia_de(d["dia_limite"])
         if not _s(d["servicio"]) or not (1 <= dia <= 31):
             rech += 1
             continue
         d["dia_limite"] = dia
-        k = _llave_obl(d["centro_costo"], d["servicio"], d["contrato"])
+        k = _llave_obl(d["centro_costo"], d["servicio"], d["contrato"], dia)
         if k in existentes:
+            ex = con.execute("SELECT correo_cajera, valor_estimado FROM gf_obligacion WHERE id=?",
+                             (existentes[k],)).fetchone()
+            if not _s(d["correo_cajera"]):      # reimportar no debe borrar lo ya completado en la app
+                d["correo_cajera"] = ex[0]
+            if not _f(d["valor_estimado"]):
+                d["valor_estimado"] = ex[1]
             guardar_obligacion(con, d, oid=existentes[k])
             act += 1
         else:
-            guardar_obligacion(con, d)
+            existentes[k] = guardar_obligacion(con, d)
             nuevas += 1
     return nuevas, act, rech
+
+
+def correos_por_cajera(con):
+    """Cajeras del catalogo con su correo (el mas comun) y cuantas obligaciones activas tienen."""
+    return _df(con, "SELECT cajera, MAX(correo_cajera) AS correo, COUNT(*) AS obligaciones"
+                    " FROM gf_obligacion WHERE activo=1 AND cajera IS NOT NULL AND cajera<>''"
+                    " GROUP BY cajera ORDER BY cajera")
+
+
+def asignar_correo_cajera(con, cajera, correo):
+    con.execute("UPDATE gf_obligacion SET correo_cajera=? WHERE cajera=?", (_s(correo).lower(), cajera))
+    con.commit()
 
 
 # --------------------------------------------------------------------------
@@ -407,8 +471,6 @@ def seguimiento(con, periodo=None, cajera=None, categoria=None, estado=None, fec
     sql, args, w = SQL_SEG, [], []
     if periodo:
         w.append("p.periodo=?"); args.append(periodo)
-    if cajera:
-        w.append("UPPER(o.cajera)=?"); args.append(cajera.strip().upper())
     if categoria:
         w.append("o.categoria=?"); args.append(categoria)
     if estado:
@@ -416,7 +478,11 @@ def seguimiento(con, periodo=None, cajera=None, categoria=None, estado=None, fec
     if w:
         sql += " WHERE " + " AND ".join(w)
     sql += " ORDER BY p.fecha_limite, o.categoria, o.centro_costo"
-    return enriquecer(_df(con, sql, args), fecha)
+    df = _df(con, sql, args)
+    if cajera:   # comparacion sin tildes ni espacios dobles (UPPER de SQLite no maneja tildes)
+        clave = _sin_tildes(_espacios(cajera)).upper()
+        df = df[df["cajera"].map(lambda x: _sin_tildes(_espacios(x)).upper()) == clave]
+    return enriquecer(df, fecha)
 
 
 def get_pago(con, pid):
