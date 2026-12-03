@@ -392,7 +392,183 @@ def _recordatorios(con, ctx):
 
 def _catalogo(con, ctx):
     st.title("Catalogo de gastos fijos")
-    t1, t2 = st.tabs(["Cargar desde Excel/CSV", "Listado y edicion"])
+    t1, t3, t2 = st.tabs(["Cargar desde Excel/CSV", "Correos de cajeras", "Listado y edicion"])
+    with t1:
+        st.caption("Sube la exportacion de tu lista de SharePoint (o la plantilla). Se leen CENTRO DE COSTO, BASE, "
+                   "CATEGORIA, SERVICIO, OPERADOR, # CONTRATO, USUARIO ASIGNADO, US LEGALIZACION, US CAUSACION y "
+                   "CORREO CAJERA (opcional). **Dia limite:** se usa la columna DIAS (dia del mes) y, si esta vacia, "
+                   "el dia de la fecha en DIA. **ESTATUS 'Sin iniciar'** queda como obligacion inactiva. Los "
+                   "espacios y las categorias escritas de varias formas se unifican. Si ya existe (centro de costo + "
+                   "servicio + contrato + dia) se actualiza sin duplicar y se conservan los correos que ya completaste.")
+        up = st.file_uploader("Archivo", type=["xlsx", "csv"], key="gf_cat_up")
+        if up is not None:
+            df, errs = gf.parse_catalogo(up.name, up.getvalue())
+            for e in errs:
+                st.error(e)
+            validas = df[(df["servicio"] != "") & (df["dia_limite"].astype(str) != "")]
+            c = st.columns(4)
+            c[0].metric("Filas leidas", len(df))
+            c[1].metric("Validas", len(validas))
+            c[2].metric("Sin servicio o sin dia (se omiten)", len(df) - len(validas))
+            c[3].metric("Inactivas (Sin iniciar)", int((validas["activo"] == 0).sum()))
+            antes = df["categoria_original"].fillna("").map(lambda x: " ".join(str(x).split()).upper()).nunique()
+            st.caption("Categorias: %d escrituras distintas -> %d tras unificar." % (antes, df["categoria"].nunique()))
+            st.dataframe(df.drop(columns=["categoria_original"]).head(20), hide_index=True,
+                         use_container_width=True)
+            if not errs and st.button("Importar catalogo", type="primary"):
+                n, a, r = gf.cargar_catalogo(con, df)
+                st.success("%d nuevos, %d actualizados, %d omitidos (sin servicio o dia valido)." % (n, a, r))
+    with t3:
+        st.caption("Escribe el correo de cada cajera una sola vez; se aplica a todos sus gastos y es donde llegan "
+                   "los recordatorios. El nombre debe ser igual al del usuario con el que ingresa.")
+        cc = gf.correos_por_cajera(con)
+        if cc.empty:
+            st.info("Primero importa el catalogo.")
+        else:
+            ed = st.data_editor(cc.rename(columns={"cajera": "Cajera", "correo": "Correo",
+                                                   "obligaciones": "Gastos activos"}),
+                                disabled=["Cajera", "Gastos activos"], hide_index=True,
+                                use_container_width=True, key="gf_ed_correos")
+            if st.button("Guardar correos", type="primary"):
+                for _, r in ed.iterrows():
+                    gf.asignar_correo_cajera(con, r["Cajera"], r["Correo"] if pd.notna(r["Correo"]) else "")
+                st.success("Correos guardados.")
+                st.rerun()
+    with t2:
+        with st.form("rc"):
+            c1, c2 = st.columns(2)
+            f = c1.date_input("Fecha de recepcion del RC", value=gf.hoy())
+            v = c2.number_input("Valor del RC", min_value=0.0, step=1000.0,
+                                value=float(fila["valor_rc"] or 0))
+            if st.form_submit_button("Guardar RC"):
+                ok, msg = gf.registrar_rc(con, pid, f, v, ctx["usuario"])
+                (st.success if ok else st.error)(msg)
+                if ok:
+                    st.rerun()
+    with t3:
+        with st.form("edit"):
+            c1, c2 = st.columns(2)
+            lim = c1.date_input("Fecha limite", value=pd.to_datetime(fila["fecha_limite"]).date())
+            vrc = c2.number_input("Valor RC", min_value=0.0, step=1000.0, value=float(fila["valor_rc"] or 0))
+            sop = st.text_input("Enlace al soporte", value=fila["soporte_url"] or "")
+            nt = st.text_input("Notas", value=fila["notas"] or "")
+            if st.form_submit_button("Guardar cambios"):
+                ok, msg = gf.editar_pago(con, pid, lim.isoformat(), vrc, sop, nt, ctx["usuario"])
+                (st.success if ok else st.error)(msg)
+                if ok:
+                    st.rerun()
+        c1, c2 = st.columns([2, 1])
+        nuevo = c1.selectbox("Cambiar estado a", gf.ESTADOS, index=gf.ESTADOS.index(fila["estado"]))
+        motivo = c1.text_input("Motivo (queda en la trazabilidad)")
+        if c2.button("Aplicar estado", use_container_width=True):
+            ok, msg = gf.cambiar_estado(con, pid, nuevo, ctx["usuario"], motivo)
+            (st.success if ok else st.error)(msg)
+            if ok:
+                st.rerun()
+        st.caption("Volver a 'Programado' o 'RC enviado' borra la fecha y el valor del pago.")
+    with t4:
+        h = gf.historial_de(con, pid)
+        if h:
+            st.dataframe(pd.DataFrame(h)[["fecha", "usuario", "campo", "antes", "despues", "motivo"]],
+                         hide_index=True, use_container_width=True)
+        else:
+            st.caption("Sin movimientos.")
+
+
+def _historial(con):
+    st.title("Historial de pagos")
+    st.caption("Base historica de todo lo pagado: que, cuanto, cuando y si fue a tiempo.")
+    per, cj, ct, _ = _filtros(con, "hi", con_estado=False)
+    df = gf.seguimiento(con, periodo=per, cajera=cj, categoria=ct)
+    cerr = df[df["estado"].isin(gf.CERRADOS)]
+    if cerr.empty:
+        st.info("Aun no hay pagos registrados.")
+        return
+    ind = gf.indicadores(cerr)
+    c = st.columns(4)
+    c[0].metric("Pagos", ind["pagados"])
+    c[1].metric("Valor total pagado", money(ind["valor_pagado"]))
+    c[2].metric("A tiempo", "%d (%.0f%%)" % (ind["pagados_a_tiempo"], ind["pct_a_tiempo"]))
+    c[3].metric("Retraso promedio (tarde)", "%.1f dias" % ind["dias_retraso_prom"])
+    _tabla(cerr.sort_values("fecha_pago", ascending=False))
+    out = cerr[["periodo", "centro_costo", "categoria", "servicio", "operador", "contrato", "cajera",
+                "fecha_limite", "fecha_pago", "valor_rc", "valor_pagado", "medio_pago", "situacion",
+                "dias_retraso", "soporte_url", "notas"]]
+    import io
+    buf = io.BytesIO()
+    out.to_excel(buf, index=False)
+    st.download_button("Descargar historial (Excel)", buf.getvalue(),
+                       file_name="historial_gastos_fijos.xlsx",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
+def _config_recordatorios():
+    try:
+        d = dict(st.secrets.get("gf_recordatorios") or {})
+    except Exception:
+        d = {}
+    return rec.Config.from_dict(d)
+
+
+def _recordatorios(con, ctx):
+    st.title("Recordatorios automaticos")
+    cfg = _config_recordatorios()
+    st.caption("Cada dia habil (7:00 a. m., festivos de Colombia excluidos) se envia un correo por cajera con "
+               "sus gastos: 3 dias antes, 1 dia antes, el dia limite, 1 dia tarde (copia a Tesoreria), "
+               "3 dias tarde (copia a Tesoreria y jefe) y luego cada %d dias hasta que se pague. "
+               "Tesoreria recibe ademas un resumen diario." % cfg.repetir_cada)
+    if cfg.smtp_ok():
+        st.success("Correo configurado (%s). Resumen a: %s" % (cfg.smtp_host, cfg.tesoreria_email or "sin definir"))
+    else:
+        st.warning("Falta configurar el correo (SMTP) en Secrets, seccion [gf_recordatorios]. "
+                   "Mientras tanto solo puedes ver la vista previa.")
+    hoy = rec.hoy_bogota()
+    ok, motivo = rec.es_dia_de_envio(hoy, cfg)
+    if not ok:
+        st.info("Hoy (%s) no es dia de envio automatico: %s." % (hoy.isoformat(), motivo))
+    p = rec.plan(con, cfg, hoy)
+    st.subheader("Que se enviaria hoy")
+    if not p["cajeras"]:
+        st.success("No hay recordatorios nuevos por enviar.")
+    for mail, g in p["cajeras"].items():
+        st.markdown("**%s** &lt;%s&gt; - %d gasto(s)%s" % (
+            g["nombre"], mail, len(g["items"]),
+            " - con copia a " + ", ".join(sorted(g["cc"])) if g["cc"] else ""), unsafe_allow_html=True)
+        st.dataframe(pd.DataFrame([{"Aviso": rec._etiqueta(r["nivel"]), "Centro de costo": r["centro_costo"],
+                                    "Servicio": r["servicio"], "Limite": r["fecha_limite"],
+                                    "Valor RC": money(r["valor_rc"])} for r in g["items"]]),
+                     hide_index=True, use_container_width=True)
+    if len(p["sin_correo"]):
+        st.error("%d gasto(s) por avisar NO tienen correo de cajera en el catalogo." % len(p["sin_correo"]))
+        st.dataframe(p["sin_correo"][["id", "centro_costo", "servicio", "cajera", "fecha_limite"]],
+                     hide_index=True, use_container_width=True)
+    if len(p["sin_rc"]):
+        st.warning("%d gasto(s) cercanos o vencidos sin RC registrado (van en el resumen)." % len(p["sin_rc"]))
+    st.subheader("Enviar ahora (manual)")
+    prueba = st.text_input("Correo de prueba (opcional)",
+                           help="Si lo llenas, TODO se envia solo a este correo y no se marca como enviado.")
+    real = st.checkbox("Confirmo que quiero enviar los correos" + ("" if prueba else " a las cajeras reales"))
+    if st.button("Enviar recordatorios", type="primary", disabled=not (real and cfg.smtp_ok())):
+        cfg.redirect = prueba.strip().lower()
+        r = rec.ejecutar(con, cfg, fecha=hoy, forzar=True)
+        for t, mail, n in r["enviados"]:
+            st.success("Enviado (%s): %s" % (t, mail))
+        for e in r["errores"]:
+            st.error(e)
+        if not r["enviados"] and not r["errores"]:
+            st.info("No habia nada nuevo por enviar.")
+    st.subheader("Recordatorios enviados")
+    h = gf.historial_recordatorios(con)
+    if h.empty:
+        st.caption("Aun no se ha enviado ninguno.")
+    else:
+        h.columns = ["Fecha", "Aviso", "Destinatarios", "Centro de costo", "Servicio", "Periodo"]
+        st.dataframe(h, hide_index=True, use_container_width=True)
+
+
+def _catalogo(con, ctx):
+    st.title("Catalogo de gastos fijos")
+    t1, t3, t2 = st.tabs(["Cargar desde Excel/CSV", "Correos de cajeras", "Listado y edicion"])
     with t1:
         st.caption("Sube la exportacion de tu lista de SharePoint. Se reconocen los encabezados: "
                    "CENTRO DE COSTO, BASE, CATEGORIA, SERVICIO, OPERADOR, # CONTRATO, DIA, "
